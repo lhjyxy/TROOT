@@ -1,0 +1,222 @@
+--- a/app/src/main/java/com/lhjyxy99/ebgtemproot/Engine.kt
++++ b/app/src/main/java/com/lhjyxy99/ebgtemproot/Engine.kt
+@@ -91,6 +91,20 @@
+     /** 仅 worker 线程读写（chain / startLsposed 任务内）。 */
+     private var rootViaShell: Boolean = false
+ 
++    /**
++     * hu 中继只有 uid=0、但 mount/chmod 等能力实测被拒（提权未完整生效：
++     * permissive 重定向或 cred 提交只完成了一部分）。此时不能再优先走 hu，
++     * 有可用 su 时改走 su；没有则本 boot 无法继续装 Magisk，只能真重启重跑。
++     * 仅 worker 线程读写，chain 开头复位。
++     */
++    private var huDegraded: Boolean = false
++
++    /** 本轮 chain 已有 root 通道通过能力实测，避免 5/6 前重复 mount 探测。 */
++    private var rootCapVerified: Boolean = false
++
++    /** 5/6 自检是否因拿不到 _text（kallsyms 受限）而无法比对偏移。 */
++    private var selfCheckTextMissing: Boolean = false
++
+     override fun isRunning(): Boolean = running.get()
+     override fun currentRunId(): Long = currentRunId
+     override fun isLsposedOnlyRun(runId: Long): Boolean = lsposedOnlyRunId == runId
+@@ -265,6 +279,9 @@
+ 
+     private fun chain(ctx: Context, installMagisk: Boolean, force: Boolean) {
+         rootViaShell = false
++        huDegraded = false
++        rootCapVerified = false
++        selfCheckTextMissing = false
+         step("1/6 环境检查")
+         if (!Shizuku.pingBinder()) {
+             throw Abort("Shizuku 服务未运行：请先在 Shizuku 应用里启动服务，再回来点开始")
+@@ -321,8 +338,34 @@
+         if (!alreadyRoot) {
+             val relay = sh("/data/local/tmp/ebg-app/hu -c id")
+             if (relay.contains("uid=0")) {
+-                log("已有存活的 root 中继（hu: ${relay.trim()}），跳过提权阶段")
+-                alreadyRoot = true
++                // uid=0 不等于提权完整生效：实测出现过 hu 只有 uid=0、
++                // gid/groups/context 仍是 shell，且 mount、chmod 他人文件、
++                // 读 kallsyms 全被拒的残缺中继。旧逻辑只看 uid=0 就跳过
++                // 提权，随后 5/6 自检全失败、6/6 在 chmod 处必然报错。
++                // 复用中继前先做能力实测，不合格就不要再往 Magisk 走。
++                if (rootCapabilityOk("/data/local/tmp/ebg-app/hu -c")) {
++                    rootCapVerified = true
++                    log("已有存活的 root 中继（hu: ${relay.trim()}），能力实测通过，跳过提权阶段")
++                    alreadyRoot = true
++                } else {
++                    huDegraded = true
++                    log("!! 已有 hu 中继只有 uid=0，能力实测未通过（hu: ${relay.trim()}），判定为残缺中继，不再优先走 hu")
++                    if (rootChannelOk("/debug_ramdisk/su -c id") &&
++                        rootCapabilityOk("/debug_ramdisk/su -c")
++                    ) {
++                        rootCapVerified = true
++                        log("已有可用的 su root 且能力实测通过，改走 su，跳过提权阶段")
++                        alreadyRoot = true
++                    } else if (installMagisk) {
++                        throw Abort(
++                            "提权失败·需重启后重试：本 boot 的 hu 中继残缺（uid=0 但 mount/chmod 被拒，" +
++                                "提权未完整生效），继续安装 Magisk 必然失败；同 boot 不要重复打链，请真重启设备后重跑"
++                        )
++                    } else {
++                        log("!! 未勾选安装 Magisk，残缺中继仅作有限 root 通道继续，自检结果以日志为准")
++                        alreadyRoot = true
++                    }
++                }
+             }
+         }
+         if (!alreadyRoot && rootChannelOk("/debug_ramdisk/su -c id")) {
+@@ -422,6 +465,25 @@
+             }
+         }
+ 
++        // 新打链或 su 复用路径同样要验能力，不能只凭 uid=0 进 Magisk：
++        // 残缺 root 在 6/6 只会以 chmod/mount Permission denied 的形式
++        // 爆出来，日志看起来像 Magisk 文件的问题，实际是提权未完整生效。
++        if (!rootViaShell && installMagisk && !huDegraded && !rootCapVerified) {
++            val huId = sh("/data/local/tmp/ebg-app/hu -c id")
++            val capOk = when {
++                huId.contains("uid=0") -> rootCapabilityOk("/data/local/tmp/ebg-app/hu -c")
++                rootChannelOk("/debug_ramdisk/su -c id") -> rootCapabilityOk("/debug_ramdisk/su -c")
++                else -> false
++            }
++            if (!capOk) {
++                throw Abort(
++                    "提权失败·需重启后重试：root 通道 uid=0 但能力实测未通过（mount/chmod 被拒，" +
++                        "提权未完整生效），已中止 Magisk 安装；同 boot 不要重复打链，请真重启设备后重跑"
++                )
++            }
++            log("root 能力实测通过（mount + chmod 他人文件）")
++        }
++
+         step("5/6 能力 + 偏移自检")
+         val offsetsOk = selfCheck(force)
+         var magiskExpected = false
+@@ -432,14 +494,24 @@
+             installMagisk(ctx)
+             magiskExpected = true
+         } else {
+-            log("!! 偏移与基线不一致，跳过 Magisk 安装（继续写内核风险高）")
++            // 旧逻辑在这里只打日志、跳过 Magisk，然后验收凭 hu uid=0
++            // 判 rootOk 并报「完成」，掩盖了自检失败。明确中止并说明原因。
++            throw Abort(
++                if (selfCheckTextMissing) {
++                    "提权失败·需重启后重试：5/6 自检拿不到 _text（kallsyms 受限，root 能力残缺），" +
++                        "偏移无法确认，已中止 Magisk 安装；请真重启设备后重跑"
++                } else {
++                    "偏移与基线不一致，已中止 Magisk 安装（继续写内核风险高）；" +
++                        "确认内核版本无误后再考虑强制模式"
++                }
++            )
+         }
+ 
+         step("验收")
+         val su = sh("/debug_ramdisk/su -c id").trim()
+         val mv = sh("/debug_ramdisk/magisk -v").trim()
+         val mnt = sh(
+-            "/debug_ramdisk/su -c 'mkdir -p /data/local/tmp/mtc && mount -t tmpfs none /data/local/tmp/mtc " +
++            "/debug_ramdisk/su -c 'mkdir -p /data/local/tmp/mtc && mount -t tmpfs tmpfs /data/local/tmp/mtc " +
+                 "&& echo MOUNT_OK; umount /data/local/tmp/mtc 2>/dev/null; rmdir /data/local/tmp/mtc 2>/dev/null'"
+         ).trim()
+         // smali 校正：rootViaShell 时不实测 hu（jadx 分支反转）。
+@@ -498,7 +570,9 @@
+         sb.append("[ -n \"\$OLD_KPTR\" ] && echo 0 > /proc/sys/kernel/kptr_restrict\n")
+         sb.append("trap '[ -n \"\$OLD_KPTR\" ] && echo \"\$OLD_KPTR\" > /proc/sys/kernel/kptr_restrict' EXIT\n")
+         sb.append("echo \"id=$(id)\"\n")
+-        sb.append("mkdir -p /data/local/tmp/mtc && mount -t tmpfs none /data/local/tmp/mtc && echo MOUNT_OK; ")
++        sb.append("grep CapEff /proc/self/status 2>/dev/null\n")
++        sb.append("echo \"enforce=$(cat /sys/fs/selinux/enforce 2>/dev/null)\"\n")
++        sb.append("mkdir -p /data/local/tmp/mtc && mount -t tmpfs tmpfs /data/local/tmp/mtc && echo MOUNT_OK; ")
+         sb.append("umount /data/local/tmp/mtc 2>/dev/null; rmdir /data/local/tmp/mtc 2>/dev/null\n")
+         sb.append("echo \"TEXT=$(grep -m1 ' _text$' /proc/kallsyms | cut -d' ' -f1)\"\n")
+         for (anchor in ANCHORS) {
+@@ -519,7 +593,11 @@
+             }
+         }
+         if (text.isNullOrEmpty() || text.matches(Regex("0+")) || !text.matches(Regex("[0-9a-fA-F]+"))) {
+-            log("!! 拿不到 _text（kallsyms 仍受限或输出异常），跳过偏移比对")
++            selfCheckTextMissing = true
++            log(
++                "!! 拿不到 _text（kallsyms 仍受限或输出异常），偏移比对未完成" +
++                    if (out.contains("MOUNT_OK")) "" else "；且 mount 实测也失败，root 能力残缺"
++            )
+             return false
+         }
+         val textAddr = BigInteger(text, 16)
+@@ -616,9 +694,17 @@
+         } else {
+             log("Magisk live 前禁用全部模块：已在设置关闭，按原样加载模块")
+         }
++        // magisk-adb 下文件是 shell(2000) 推送的、属主为 shell。收紧权限
++        // 应由属主 shell 做；旧逻辑让 root 通道 chmod -R，root 能力残缺时
++        // 每个文件都报 Operation not permitted 并在 set -e 下中止，看起来
++        // 像 Magisk 文件损坏。属主先 chmod 到 700，root 启动脚本不再重复。
++        val chmodOut = sh("chmod -R go-rwx /data/local/tmp/magisk-adb 2>&1; echo CHMOD_RC=\$?")
++        if (!chmodOut.contains("CHMOD_RC=0")) {
++            log("!! shell 收紧 magisk-adb 权限失败: ${chmodOut.trim()}")
++        }
+         val launchOut = runRootScript(
+             "launch_setup.sh",
+-            "#!/system/bin/sh\numask 022\nset -e\nchmod -R go-rwx /data/local/tmp/magisk-adb\n" +
++            "#!/system/bin/sh\numask 022\nset -e\n" +
+                 "mkdir -p /dev/.hagisk_dev && chmod 700 /dev/.hagisk_dev && chown 0:0 /dev/.hagisk_dev\n" +
+                 "setsid sh /data/local/tmp/magisk-adb/setup.sh up > /data/local/tmp/oc_setup.log 2>&1 < /dev/null &\n" +
+                 "echo LAUNCHED\n"
+@@ -722,8 +808,47 @@
+         return rootExec(cmd)
+     }
+ 
++    /**
++     * root 通道能力实测：不看 id 字符串，实测 Magisk live 真正需要的两件事——
++     * chmod 一个属主为 shell 的文件、mount tmpfs。uid=0 但提权残缺的通道
++     * （permissive/cred 未完整生效）这两项都会被拒，提前在这里拦下，
++     * 避免到 6/6 才以 chmod Permission denied 的形式失败。
++     * [prefix] 形如 "/data/local/tmp/ebg-app/hu -c" 或 "/debug_ramdisk/su -c"。
++     */
++    private fun rootCapabilityOk(prefix: String): Boolean {
++        sh(
++            "rm -f /data/local/tmp/.ebg_cap_probe; : > /data/local/tmp/.ebg_cap_probe; " +
++                "chmod 644 /data/local/tmp/.ebg_cap_probe"
++        )
++        val out = try {
++            sh(
++                "$prefix 'id; grep CapEff /proc/self/status 2>/dev/null; " +
++                    "echo enforce=\$(cat /sys/fs/selinux/enforce 2>/dev/null); " +
++                    "chmod 700 /data/local/tmp/.ebg_cap_probe && echo CHMOD_OK; " +
++                    "mkdir -p /data/local/tmp/mtc_probe && " +
++                    "mount -t tmpfs tmpfs /data/local/tmp/mtc_probe && echo MOUNT_OK; " +
++                    "umount /data/local/tmp/mtc_probe 2>/dev/null; " +
++                    "rmdir /data/local/tmp/mtc_probe 2>/dev/null; true'"
++            )
++        } catch (e: Abort) {
++            log("root 能力实测执行失败（$prefix）: ${e.message}")
++            ""
++        }
++        sh("rm -f /data/local/tmp/.ebg_cap_probe 2>/dev/null; true")
++        val ok = out.contains("uid=0") && out.contains("CHMOD_OK") && out.contains("MOUNT_OK")
++        log(
++            "root 能力实测（$prefix）: " + if (ok) "通过" else "未通过" +
++                " | " + out.trim().replace("\n", " | ")
++        )
++        return ok
++    }
++
+     private fun rootExec(cmd: String): String {
+         if (rootViaShell) return sh(cmd)
++        // hu 已判定残缺时优先 su，避免明明有可用 su 还走坏通道。
++        if (huDegraded && rootChannelOk("/debug_ramdisk/su -c id")) {
++            return sh("/debug_ramdisk/su -c '$cmd'")
++        }
+         val huBin = findHuBinary()
+         if (huBin != null) return sh("$huBin -c '$cmd'")
+         if (rootChannelOk("/debug_ramdisk/su -c id")) return sh("/debug_ramdisk/su -c '$cmd'")
+@@ -731,6 +856,7 @@
+     }
+ 
+     private fun findHuBinary(): String? {
++        if (huDegraded) return null
+         for (cand in arrayOf("/data/local/tmp/ebg-app/hu", "/data/local/tmp/hu")) {
+             val t = Shell.run("test -x $cand && echo OK", ROOT_PROBE_TIMEOUT_MS)
+             if (!t.timedOut && t.error == null && t.out.trim() == "OK" &&
