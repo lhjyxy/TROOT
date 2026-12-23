@@ -1,13 +1,14 @@
 --- a/app/src/main/java/com/lhjyxy99/ebgtemproot/Engine.kt
 +++ b/app/src/main/java/com/lhjyxy99/ebgtemproot/Engine.kt
-@@ -91,6 +91,20 @@
+@@ -91,6 +91,21 @@
      /** 仅 worker 线程读写（chain / startLsposed 任务内）。 */
      private var rootViaShell: Boolean = false
  
 +    /**
 +     * hu 中继只有 uid=0、但 mount/chmod 等能力实测被拒（提权未完整生效：
 +     * permissive 重定向或 cred 提交只完成了一部分）。此时不能再优先走 hu，
-+     * 有可用 su 时改走 su；没有则本 boot 无法继续装 Magisk，只能真重启重跑。
++     * 有可用 su 时改走 su；没有也按 1.4.91 定版继续 Magisk（chmod 失败
++     * 不阻断），成败以验收为准，不凭能力实测提前判定提权失败。
 +     * 仅 worker 线程读写，chain 开头复位。
 +     */
 +    private var huDegraded: Boolean = false
@@ -21,7 +22,7 @@
      override fun isRunning(): Boolean = running.get()
      override fun currentRunId(): Long = currentRunId
      override fun isLsposedOnlyRun(runId: Long): Boolean = lsposedOnlyRunId == runId
-@@ -265,6 +279,9 @@
+@@ -265,6 +280,9 @@
  
      private fun chain(ctx: Context, installMagisk: Boolean, force: Boolean) {
          rootViaShell = false
@@ -31,7 +32,7 @@
          step("1/6 环境检查")
          if (!Shizuku.pingBinder()) {
              throw Abort("Shizuku 服务未运行：请先在 Shizuku 应用里启动服务，再回来点开始")
-@@ -321,8 +338,34 @@
+@@ -321,8 +339,34 @@
          if (!alreadyRoot) {
              val relay = sh("/data/local/tmp/ebg-app/hu -c id")
              if (relay.contains("uid=0")) {
@@ -55,20 +56,20 @@
 +                        rootCapVerified = true
 +                        log("已有可用的 su root 且能力实测通过，改走 su，跳过提权阶段")
 +                        alreadyRoot = true
-+                    } else if (installMagisk) {
-+                        throw Abort(
-+                            "提权失败·需重启后重试：本 boot 的 hu 中继残缺（uid=0 但 mount/chmod 被拒，" +
-+                                "提权未完整生效），继续安装 Magisk 必然失败；同 boot 不要重复打链，请真重启设备后重跑"
-+                        )
 +                    } else {
-+                        log("!! 未勾选安装 Magisk，残缺中继仅作有限 root 通道继续，自检结果以日志为准")
++                        // 1.4.91 真机定版：hu uid=0 但 mount/chmod/kallsyms
++                        // 被拒时不判定提权失败、不阻断 Magisk（chmod 失败
++                        // 不阻断、拿不到 _text 闸门通过继续）。能力实测只作
++                        // 诊断记录，成败以 Magisk 验收（su/magisk/MOUNT_OK）
++                        // 为准；验收失败如实显示，不显示完成。
++                        log("!! hu 能力实测未通过，仅作诊断记录，按定版继续 Magisk，成败以验收为准")
 +                        alreadyRoot = true
 +                    }
 +                }
              }
          }
          if (!alreadyRoot && rootChannelOk("/debug_ramdisk/su -c id")) {
-@@ -422,6 +465,25 @@
+@@ -422,24 +466,49 @@
              }
          }
  
@@ -83,18 +84,23 @@
 +                else -> false
 +            }
 +            if (!capOk) {
-+                throw Abort(
-+                    "提权失败·需重启后重试：root 通道 uid=0 但能力实测未通过（mount/chmod 被拒，" +
-+                        "提权未完整生效），已中止 Magisk 安装；同 boot 不要重复打链，请真重启设备后重跑"
-+                )
++                log("!! root 能力实测未通过（mount/chmod 被拒），仅作诊断记录，按定版继续 Magisk，成败以验收为准")
++            } else {
++                log("root 能力实测通过（mount + chmod 他人文件）")
 +            }
-+            log("root 能力实测通过（mount + chmod 他人文件）")
 +        }
 +
          step("5/6 能力 + 偏移自检")
          val offsetsOk = selfCheck(force)
          var magiskExpected = false
-@@ -432,14 +494,24 @@
+         if (!installMagisk) {
+             log("（未勾选安装 Magisk，跳过）")
+-        } else if (offsetsOk || force) {
++        } else if (offsetsOk || force || selfCheckTextMissing) {
++            if (selfCheckTextMissing && !offsetsOk) {
++                log("拿不到 _text ≠ 偏移不一致，闸门已通过，按原成功路径继续 Magisk（1.4.91 定版）")
++            }
+             step("6/6 Magisk 31.1 live 安装 + su 授权")
              installMagisk(ctx)
              magiskExpected = true
          } else {
@@ -102,13 +108,8 @@
 +            // 旧逻辑在这里只打日志、跳过 Magisk，然后验收凭 hu uid=0
 +            // 判 rootOk 并报「完成」，掩盖了自检失败。明确中止并说明原因。
 +            throw Abort(
-+                if (selfCheckTextMissing) {
-+                    "提权失败·需重启后重试：5/6 自检拿不到 _text（kallsyms 受限，root 能力残缺），" +
-+                        "偏移无法确认，已中止 Magisk 安装；请真重启设备后重跑"
-+                } else {
-+                    "偏移与基线不一致，已中止 Magisk 安装（继续写内核风险高）；" +
-+                        "确认内核版本无误后再考虑强制模式"
-+                }
++                "偏移与基线不一致，已中止 Magisk 安装（继续写内核风险高）；" +
++                    "确认内核版本无误后再考虑强制模式"
 +            )
          }
  
@@ -121,7 +122,7 @@
                  "&& echo MOUNT_OK; umount /data/local/tmp/mtc 2>/dev/null; rmdir /data/local/tmp/mtc 2>/dev/null'"
          ).trim()
          // smali 校正：rootViaShell 时不实测 hu（jadx 分支反转）。
-@@ -498,7 +570,9 @@
+@@ -498,7 +567,9 @@
          sb.append("[ -n \"\$OLD_KPTR\" ] && echo 0 > /proc/sys/kernel/kptr_restrict\n")
          sb.append("trap '[ -n \"\$OLD_KPTR\" ] && echo \"\$OLD_KPTR\" > /proc/sys/kernel/kptr_restrict' EXIT\n")
          sb.append("echo \"id=$(id)\"\n")
@@ -132,7 +133,7 @@
          sb.append("umount /data/local/tmp/mtc 2>/dev/null; rmdir /data/local/tmp/mtc 2>/dev/null\n")
          sb.append("echo \"TEXT=$(grep -m1 ' _text$' /proc/kallsyms | cut -d' ' -f1)\"\n")
          for (anchor in ANCHORS) {
-@@ -519,7 +593,11 @@
+@@ -519,7 +590,11 @@
              }
          }
          if (text.isNullOrEmpty() || text.matches(Regex("0+")) || !text.matches(Regex("[0-9a-fA-F]+"))) {
@@ -145,26 +146,23 @@
              return false
          }
          val textAddr = BigInteger(text, 16)
-@@ -616,9 +694,17 @@
+@@ -616,9 +691,14 @@
          } else {
              log("Magisk live 前禁用全部模块：已在设置关闭，按原样加载模块")
          }
-+        // magisk-adb 下文件是 shell(2000) 推送的、属主为 shell。收紧权限
-+        // 应由属主 shell 做；旧逻辑让 root 通道 chmod -R，root 能力残缺时
-+        // 每个文件都报 Operation not permitted 并在 set -e 下中止，看起来
-+        // 像 Magisk 文件损坏。属主先 chmod 到 700，root 启动脚本不再重复。
-+        val chmodOut = sh("chmod -R go-rwx /data/local/tmp/magisk-adb 2>&1; echo CHMOD_RC=\$?")
-+        if (!chmodOut.contains("CHMOD_RC=0")) {
-+            log("!! shell 收紧 magisk-adb 权限失败: ${chmodOut.trim()}")
-+        }
++        // 1.4.91 真机日志：DISABLE_DONE 后 launch 脚本 chmod -R go-rwx
++        // 对 shell 属主文件逐个报 Operation not permitted，set -e 下中止，
++        // Magisk 根本没启动。定版修法：文件推送时已设可执行（493/0755）、
++        // 目录 0755，收紧权限只是附带动作，chmod 失败不阻断启动。
          val launchOut = runRootScript(
              "launch_setup.sh",
 -            "#!/system/bin/sh\numask 022\nset -e\nchmod -R go-rwx /data/local/tmp/magisk-adb\n" +
 +            "#!/system/bin/sh\numask 022\nset -e\n" +
++                "chmod -R go-rwx /data/local/tmp/magisk-adb 2>/dev/null || true\n" +
                  "mkdir -p /dev/.hagisk_dev && chmod 700 /dev/.hagisk_dev && chown 0:0 /dev/.hagisk_dev\n" +
                  "setsid sh /data/local/tmp/magisk-adb/setup.sh up > /data/local/tmp/oc_setup.log 2>&1 < /dev/null &\n" +
                  "echo LAUNCHED\n"
-@@ -722,8 +808,47 @@
+@@ -722,8 +802,47 @@
          return rootExec(cmd)
      }
  
@@ -212,7 +210,7 @@
          val huBin = findHuBinary()
          if (huBin != null) return sh("$huBin -c '$cmd'")
          if (rootChannelOk("/debug_ramdisk/su -c id")) return sh("/debug_ramdisk/su -c '$cmd'")
-@@ -731,6 +856,7 @@
+@@ -731,6 +850,7 @@
      }
  
      private fun findHuBinary(): String? {
